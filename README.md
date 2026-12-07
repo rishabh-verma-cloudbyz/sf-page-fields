@@ -1,40 +1,131 @@
 # sf-page-fields
 
-Lists every field placed on a Salesforce Lightning record page (or a classic page layout) in the terminal:
-tab, section, label, API name, type, required on the page / in the database, read-only, visibility rules,
-picklist values, formulas, lookup targets and help text. Fields from related records (`Account.Name`) are
-followed to their own object.
+Lists every field placed on a Salesforce Lightning record page (or a classic page layout): tab, section,
+label, API name, type, required on the page / in the database, read-only, visibility rules, picklist values,
+formulas, lookup targets and help text. Fields from related records (`Account.Name`) are followed to their
+own object. Results show in your browser (or the terminal) and can be exported to CSV, Excel or PDF.
 
-It is read-only: it only runs queries, describes and `sf org login web`.
+It is **read-only**: it only runs queries, describes and the Salesforce login. Nothing in the org is changed.
 
-## Needs
+---
 
-- Python 3.8+ (standard library only, nothing to install)
+## Install on Windows (step by step)
+
+You need three things: **Python**, the **Salesforce CLI**, and the tool itself (one file). This takes about
+10 minutes. You do not need admin knowledge or any coding.
+
+### Step 1: Install Python
+
+1. Go to <https://www.python.org/downloads/windows/> and click the **Download Python 3.x** button at the top.
+2. Run the downloaded installer.
+3. On the first screen, **tick "Add python.exe to PATH"** at the bottom. This is important.
+4. Click **Install Now** and wait for it to finish, then click **Close**.
+
+> Prefer the command line? In PowerShell: `winget install Python.Python.3.12`
+
+### Step 2: Install the Salesforce CLI
+
+1. Go to <https://developer.salesforce.com/tools/salesforcecli> and download the **Windows** installer (`.exe`).
+2. Run it and accept the defaults until it finishes.
+
+> If you already use Salesforce in VS Code, you may have it already: Step 4 will tell you.
+
+### Step 3: Get the tool
+
+The repository is private, so the owner must first add your GitHub account as a collaborator
+(GitHub repo > **Settings** > **Collaborators**). Then, signed in to GitHub:
+
+1. Open the repository page on GitHub.
+2. Click the green **Code** button > **Download ZIP**.
+3. Right-click the downloaded ZIP > **Extract All...** and extract it to a folder you will remember,
+   for example `C:\Tools\sf-page-fields`.
+
+The only file that matters is `sf_page_fields.py`. If someone sent you that file directly, just put it in a
+folder, for example `C:\Tools\sf-page-fields`, and skip the GitHub part.
+
+> With Git installed you can instead run: `git clone https://github.com/rishabh-verma-cloudbyz/sf-page-fields.git C:\Tools\sf-page-fields`
+
+### Step 4: Check that everything is installed
+
+1. **Close any PowerShell or Command Prompt windows that were already open** (they don't see the new installs).
+2. Open the tool's folder in File Explorer (e.g. `C:\Tools\sf-page-fields`).
+3. Click in the address bar at the top, type `powershell` and press **Enter**. A PowerShell window opens in that folder.
+4. Run these two commands, one at a time:
+
+   ```
+   py --version
+   sf --version
+   ```
+
+   Each should print a version number (for example `Python 3.12.7` and `@salesforce/cli/2.x.x ...`).
+   If either says *"not recognized"*, see [Troubleshooting](#troubleshooting).
+
+### Step 5: Start the tool
+
+In the same PowerShell window (opened in the tool's folder):
+
+```
+py sf_page_fields.py
+```
+
+Your browser opens the tool. **Leave the PowerShell window open while you use it**: closing it stops the tool.
+If the browser doesn't open by itself, copy the `http://127.0.0.1:...` address shown in PowerShell into your browser.
+
+Next time you only need Step 5 (open PowerShell in the folder, run `py sf_page_fields.py`).
+
+---
+
+## Using the tool
+
+The page walks you through four steps; each unlocks when the one before is done.
+
+1. **Authenticate with the org**
+   - If this PC has logged in to Salesforce with the CLI (or VS Code) before, those orgs are in the list:
+     pick one and click **Use this org**.
+   - Otherwise open **Log in to a new org**, choose **Production / Developer**, **Sandbox**, or
+     **My Domain URL** (paste your org's login URL, e.g. `https://yourcompany--dev.sandbox.my.salesforce.com`),
+     type a short alias (e.g. `mydev`) and click **Log in**. A Salesforce login tab opens: log in there and
+     click **Allow** if asked, then come back to the tool. You only do this once per org; the CLI remembers it.
+2. **Pick the object**: start typing its API name (e.g. `Account`) and choose it from the suggestions,
+   then click **Find its pages**.
+3. **Pick the record page or page layout**, then click **Show fields**.
+   Not sure which page users see? In Salesforce Setup > Lightning App Builder, open the page and check **Activation**.
+4. **Fields on the page**: a table grouped by tab and section. Use the filter box to narrow it down.
+   - **Export CSV** / **Export Excel** save the rows shown to your Downloads folder.
+   - **Export PDF** opens the print window: choose **Save as PDF** as the printer/destination.
+   - If a note says the page also has a *Record Detail* component, pick that page's layout in step 3 to see
+     the rest of its fields.
+
+Click **Quit** (top right) when you are done, or close the PowerShell window.
+
+Prefer the terminal? `py sf_page_fields.py --cli` runs the same steps as text prompts.
+
+---
+
+## Troubleshooting
+
+| Problem | Fix |
+|---|---|
+| `py` is not recognized | Try `python sf_page_fields.py` instead. If that also fails, re-run the Python installer, choose **Modify** / reinstall, and tick **Add python.exe to PATH**. Then open a new PowerShell window. |
+| `sf` is not recognized, or the tool says *Salesforce CLI (sf) not found* | Install the CLI (Step 2), then **close and reopen** PowerShell. Restart the PC if it still isn't found. |
+| *can't open file ... sf_page_fields.py* | PowerShell is not in the tool's folder. Open it from the folder's address bar (Step 4), or run it with the full path: `py C:\Tools\sf-page-fields\sf_page_fields.py` |
+| The browser didn't open | Copy the `http://127.0.0.1:...` address printed in PowerShell into any browser. |
+| **Use this org** shows an error (e.g. expired or invalid token) | Log in to that org again with **Log in to a new org** (same alias is fine). |
+| Login tab never finishes | Make sure you picked the right type: **Sandbox** for sandboxes, or use **My Domain URL** with your org's exact login URL. |
+| A Windows security prompt appears the first time | Python is starting a server that is reachable **only from this PC** (`127.0.0.1`). It is safe to allow. |
+
+---
+
+## Requirements (any OS)
+
+- Python 3.8+ (standard library only, nothing else to install)
 - Salesforce CLI `sf` on PATH
 
-## Run
-
-```
-python3 sf_page_fields.py          # opens the tool in your browser   (Windows: py sf_page_fields.py)
-python3 sf_page_fields.py --cli    # same steps in the terminal
-```
-
-The browser version is a page served by the script itself on `127.0.0.1` (this computer only); keep the
-terminal window open while you use it and press Quit in the page (or Ctrl+C) to stop. No Tkinter or other
-GUI library is needed.
-
-The tool walks you through:
-
-1. **Authenticate**: pick an org this computer is already connected to, or log in (Production, Sandbox or My Domain URL) in the browser.
-2. **Object**: type the API name or part of it to search.
-3. **Record page**: pick one of the object's Lightning record pages, or type `l` to use a page layout. To see which page users get, open it in Lightning App Builder and check Activation.
-4. **Placement**: reads where each field sits. Dynamic Forms pages give tab, section, page behaviour and visibility rules. A page with a Record Detail component also asks for the page layout behind it, since those fields live on the layout.
-5. **Describe**: shows each field, grouped by section, plus a summary. In the browser the table has a filter box.
-
-In the browser, step 4 also has **Export CSV**, **Export Excel** (.xlsx) and **Export PDF**. They export the rows shown,
-so a filter applies. PDF opens the browser's print window: choose "Save as PDF" as the destination.
+macOS / Linux: `python3 sf_page_fields.py` (or `--cli` for the terminal version).
 
 ## The same steps by hand
+
+What the tool does under the hood, if you want to reproduce it with the CLI:
 
 ```
 sf data query -o ORG -q "SELECT DurableId FROM EntityDefinition WHERE QualifiedApiName='Object__c'"
