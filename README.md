@@ -32,10 +32,9 @@ You need three things: **Python**, the **Salesforce CLI**, and the tool itself (
 
 ### Step 3: Get the tool
 
-The repository is private, so the owner must first add your GitHub account as a collaborator
-(GitHub repo > **Settings** > **Collaborators**). Then, signed in to GitHub:
+No GitHub account is needed.
 
-1. Open the repository page on GitHub.
+1. Open <https://github.com/rishabh-verma-cloudbyz/sf-page-fields>.
 2. Click the green **Code** button > **Download ZIP**.
 3. Right-click the downloaded ZIP > **Extract All...** and extract it to a folder you will remember,
    for example `C:\Tools\sf-page-fields`.
