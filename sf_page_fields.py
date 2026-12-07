@@ -13,12 +13,20 @@ Guided steps:
 
 Read-only: it only runs queries, describes and `sf org login`. Nothing in the org
 is changed. Needs Python 3.8+ and the Salesforce CLI (`sf`) on PATH.
+
+  python3 sf_page_fields.py         opens the tool in your browser (local only)
+  python3 sf_page_fields.py --cli   runs the same steps in the terminal
 """
+import http.server
 import json
 import os
+import re
+import secrets
 import shutil
 import subprocess
 import sys
+import threading
+import webbrowser
 
 SF = shutil.which("sf")
 ENV = dict(os.environ, SF_DISABLE_AUTOUPDATE="true", SF_AUTOUPDATE_DISABLE="true")
@@ -95,16 +103,20 @@ def login():
     return alias
 
 
+def connected_orgs():
+    orgs, seen = [], set()
+    for group in sf("org", "list").values():
+        for o in group if isinstance(group, list) else []:
+            if o.get("username") not in seen:
+                seen.add(o.get("username"))
+                orgs.append(o)
+    return orgs
+
+
 def pick_org():
     step(1, "Authenticate with the org")
     while True:
-        res = sf("org", "list")
-        orgs, seen = [], set()
-        for group in res.values():
-            for o in group if isinstance(group, list) else []:
-                if o.get("username") not in seen:
-                    seen.add(o.get("username"))
-                    orgs.append(o)
+        orgs = connected_orgs()
         if orgs:
             print("Orgs this computer is already connected to:")
             labels = [f"{o.get('alias') or '-':<16} {o['username']:<45} {o.get('connectedStatus', '')}" for o in orgs]
@@ -150,14 +162,36 @@ def pick_object(org):
 
 # --------------------------------------------------------------- step 3: page
 
-def pick_source(org, obj):
-    """Return ('page', id, name) or ('layout', id, name)."""
-    step(3, "Pick the record page")
+def list_pages(org, obj):
+    """Return (object's DurableId, its Lightning record pages newest first)."""
     ent = query(org, f"SELECT DurableId FROM EntityDefinition WHERE QualifiedApiName = '{obj}'")
+    if not ent:
+        raise SfError(f"Object {obj} not found.")
     durable = ent[0]["DurableId"]
     pages = query(org, "SELECT Id, DeveloperName, MasterLabel, LastModifiedDate FROM FlexiPage "
                        f"WHERE EntityDefinitionId = '{durable}' AND Type = 'RecordPage' "
                        "ORDER BY LastModifiedDate DESC", tooling=True)
+    return durable, pages
+
+
+def list_layouts(org, durable):
+    """Page layouts, each with 'profiles': the profile names it is assigned to."""
+    layouts = query(org, f"SELECT Id, Name FROM Layout WHERE TableEnumOrId = '{durable}' ORDER BY Name", tooling=True)
+    used = {}
+    for r in query(org, f"SELECT LayoutId, Profile.Name FROM ProfileLayout WHERE TableEnumOrId = '{durable}'", tooling=True):
+        if r.get("Profile"):
+            used.setdefault(r["LayoutId"], set()).add(r["Profile"]["Name"])
+    return [{"Id": l["Id"], "Name": l["Name"], "profiles": sorted(used.get(l["Id"], []))} for l in layouts]
+
+
+def profiles_text(profs):
+    return ", ".join(profs[:4]) + (f" +{len(profs) - 4} more" if len(profs) > 4 else "") or "no profiles"
+
+
+def pick_source(org, obj):
+    """Return ('page', id, name) or ('layout', id, name)."""
+    step(3, "Pick the record page")
+    durable, pages = list_pages(org, obj)
     if pages:
         print(f"Lightning record pages on {obj} (newest first).")
         print("Not sure which one users see? In Setup > Lightning App Builder, open the page and check Activation.")
@@ -172,19 +206,11 @@ def pick_source(org, obj):
 
 
 def pick_layout(org, durable):
-    layouts = query(org, f"SELECT Id, Name FROM Layout WHERE TableEnumOrId = '{durable}' ORDER BY Name", tooling=True)
+    layouts = list_layouts(org, durable)
     if not layouts:
         raise SfError("This object has no page layouts either.")
-    used = {}
-    for r in query(org, f"SELECT LayoutId, Profile.Name FROM ProfileLayout WHERE TableEnumOrId = '{durable}'", tooling=True):
-        if r.get("Profile"):
-            used.setdefault(r["LayoutId"], set()).add(r["Profile"]["Name"])
     print("Page layouts (with the profiles they are assigned to):")
-    labels = []
-    for l in layouts:
-        profs = sorted(used.get(l["Id"], []))
-        shown = ", ".join(profs[:4]) + (f" +{len(profs) - 4} more" if len(profs) > 4 else "")
-        labels.append(f"{l['Name']}  ({shown or 'no profiles'})")
+    labels = [f"{l['Name']}  ({profiles_text(l['profiles'])})" for l in layouts]
     l = layouts[choose(labels, "Pick a number: ")]
     return "layout", l["Id"], l["Name"], durable
 
@@ -293,48 +319,347 @@ def type_text(f):
     return t
 
 
+def describe_rows(org, obj, rows):
+    """Turn placement rows into dicts with everything the describe adds."""
+    d, out = Describer(org), []
+    for n, (location, path, behaviour, rule) in enumerate(rows, 1):
+        fobj, f = d.resolve(obj, path)
+        info = {"n": n, "location": location, "api": path, "on_object": fobj if "." in path else "",
+                "page": behaviour, "rule": rule, "missing": f is None, "label": path, "type": "",
+                "db_required": False, "lookup": "", "values": "", "formula": "", "help": ""}
+        if f:
+            info.update(
+                label=f["label"], type=type_text(f),
+                db_required=not f["nillable"] and f["createable"] and not f["defaultedOnCreate"] and f["type"] != "boolean",
+                lookup=", ".join(f["referenceTo"]) if f["type"] == "reference" else "",
+                values=", ".join(v["value"] for v in f["picklistValues"] if v["active"])
+                if f["type"] in ("picklist", "multipicklist") else "",
+                formula=" ".join((f.get("calculatedFormula") or "").split()),
+                help=f.get("inlineHelpText") or "")
+        out.append(info)
+    return out
+
+
+def summary_text(fields):
+    return (f"{len(fields)} fields, {sum(f['page'] == 'required' for f in fields)} required on the page, "
+            f"{sum(bool(f['rule']) for f in fields)} with visibility rules, "
+            f"{sum(bool(f['on_object']) for f in fields)} from related records.")
+
+
 def report(org, obj, source_name, rows):
     step(5, "Describe each field")
-    d = Describer(org)
+    fields = describe_rows(org, obj, rows)
     print(f"\nObject: {obj}    Source: {source_name}    Fields placed: {len(rows)}")
-    current, n = None, 0
-    page_req = has_rule = related = 0
-    for location, path, behaviour, rule in rows:
-        if location != current:
-            current = location
-            count = sum(1 for r in rows if r[0] == location)
-            print(f"\n--- {location} ({count}) " + "-" * max(0, 60 - len(location)))
-        n += 1
-        fobj, f = d.resolve(obj, path)
-        flags = []
-        if behaviour == "required":
-            flags.append("REQUIRED on page")
-            page_req += 1
-        elif behaviour == "readonly":
-            flags.append("READ-ONLY on page")
-        if "." in path:
-            related += 1
-        if f is None:
-            print(f"{n:>3}. {path}  ** not found: deleted, or your user cannot see it **")
+    current = None
+    for i in fields:
+        if i["location"] != current:
+            current = i["location"]
+            count = sum(1 for r in fields if r["location"] == current)
+            print(f"\n--- {current} ({count}) " + "-" * max(0, 60 - len(current)))
+        if i["missing"]:
+            print(f"{i['n']:>3}. {i['api']}  ** not found: deleted, or your user cannot see it **")
             continue
-        if not f["nillable"] and f["createable"] and not f["defaultedOnCreate"] and f["type"] != "boolean":
+        flags = {"required": ["REQUIRED on page"], "readonly": ["READ-ONLY on page"]}.get(i["page"], [])
+        if i["db_required"]:
             flags.append("required in database")
-        print(f"{n:>3}. {f['label']}" + (f"   [{'; '.join(flags)}]" if flags else ""))
-        print(f"       API:  {path}" + (f"   (field on {fobj})" if "." in path else ""))
-        print(f"       Type: {type_text(f)}")
-        if rule:
-            has_rule += 1
-            print(f"       Shown only when: {rule}")
-        if f["type"] == "reference":
-            print(f"       Looks up: {', '.join(f['referenceTo'])}")
-        if f["type"] in ("picklist", "multipicklist"):
-            print(f"       Values: {', '.join(v['value'] for v in f['picklistValues'] if v['active'])}")
-        if f.get("calculatedFormula"):
-            print(f"       Formula: {' '.join(f['calculatedFormula'].split())}")
-        if f.get("inlineHelpText"):
-            print(f"       Help: {f['inlineHelpText']}")
-    print(f"\nSummary: {len(rows)} fields, {page_req} required on the page, "
-          f"{has_rule} with visibility rules, {related} from related records.")
+        print(f"{i['n']:>3}. {i['label']}" + (f"   [{'; '.join(flags)}]" if flags else ""))
+        print(f"       API:  {i['api']}" + (f"   (field on {i['on_object']})" if i["on_object"] else ""))
+        print(f"       Type: {i['type']}")
+        for key, title in (("rule", "Shown only when"), ("lookup", "Looks up"), ("values", "Values"),
+                           ("formula", "Formula"), ("help", "Help")):
+            if i[key]:
+                print(f"       {title}: {i[key]}")
+    print(f"\nSummary: {summary_text(fields)}")
+
+
+# ----------------------------------------------------------------------- GUI
+# A small web server on 127.0.0.1 serves one page; the page calls /api/<action>.
+
+ORG_RE = re.compile(r"^[\w.@+-]+$")
+NAME_RE = re.compile(r"^\w+$")
+ID_RE = re.compile(r"^[A-Za-z0-9]{15,18}$")
+
+
+def checked(value, pattern, what):
+    if not isinstance(value, str) or not pattern.match(value):
+        raise SfError(f"Invalid {what}.")
+    return value
+
+
+def gui_api(action, a):
+    if action == "orgs":
+        return [{"value": o.get("alias") or o["username"], "alias": o.get("alias") or "",
+                 "username": o["username"], "status": o.get("connectedStatus") or ""} for o in connected_orgs()]
+    if action == "login":
+        url, alias = a.get("url", "").strip().rstrip("/"), checked(a.get("alias"), ORG_RE, "alias")
+        if not url.startswith("http"):
+            url = "https://" + url
+        p = subprocess.run([SF, "org", "login", "web", "--alias", alias, "--instance-url", url],
+                           env=ENV, capture_output=True, encoding="utf-8", errors="replace")
+        if p.returncode != 0:
+            raise SfError("Login did not finish. " + (p.stderr or p.stdout).strip()[-300:])
+        a = {"org": alias}
+        action = "connect"
+    org = checked(a.get("org"), ORG_RE, "org")
+    if action == "connect":
+        info = sf("org", "display", "-o", org)
+        return {"org": org, "username": info.get("username"), "instanceUrl": info.get("instanceUrl")}
+    if action == "objects":
+        return sf("sobject", "list", "-o", org, "--sobject", "all")
+    obj = checked(a.get("obj"), NAME_RE, "object")
+    if action == "sources":
+        durable, pages = list_pages(org, obj)
+        return {"pages": [{"id": p["Id"], "label": f"{p['MasterLabel']}  [{p['DeveloperName']}]  modified "
+                           f"{p['LastModifiedDate'][:10]}", "name": p["DeveloperName"]} for p in pages],
+                "layouts": [{"id": l["Id"], "label": f"{l['Name']}  ({profiles_text(l['profiles'])})",
+                             "name": l["Name"]} for l in list_layouts(org, durable)]}
+    if action == "fields":
+        sid = checked(a.get("id"), ID_RE, "page id")
+        if a.get("kind") == "page":
+            rows, uses_layout = page_fields(org, sid)
+        else:
+            rows, uses_layout = layout_fields(org, sid), False
+        fields = describe_rows(org, obj, rows)
+        return {"fields": fields, "summary": summary_text(fields), "usesLayout": uses_layout}
+    raise SfError("Unknown action.")
+
+
+def run_gui():
+    token = secrets.token_urlsafe(16)
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def send(self, code, body, ctype):
+            data = body.encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def local(self):  # refuse other hostnames (DNS rebinding)
+            return self.headers.get("Host", "").split(":")[0] in ("127.0.0.1", "localhost")
+
+        def do_GET(self):
+            if self.local() and self.path == "/":
+                self.send(200, PAGE.replace("__TOKEN__", token), "text/html; charset=utf-8")
+            else:
+                self.send(404, "Not found", "text/plain")
+
+        def do_POST(self):
+            if not (self.local() and self.headers.get("X-Token") == token and self.path.startswith("/api/")):
+                return self.send(403, "Forbidden", "text/plain")
+            action = self.path[5:]
+            if action == "quit":
+                self.send(200, json.dumps({"ok": True}), "application/json")
+                threading.Thread(target=server.shutdown).start()
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                result = gui_api(action, json.loads(self.rfile.read(length) or b"{}"))
+                body = {"ok": True, "result": result}
+            except SfError as e:
+                body = {"ok": False, "error": str(e)}
+            except Exception as e:  # show anything unexpected in the page, keep the server up
+                body = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+            self.send(200, json.dumps(body), "application/json")
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    url = f"http://127.0.0.1:{server.server_port}/"
+    print(f"Record page field inspector is open at {url}\nKeep this window open. Press Ctrl+C (or Quit in the page) to stop.", flush=True)
+    webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    print("Stopped.")
+
+
+PAGE = r"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Record page field inspector</title>
+<style>
+  body { font: 14px/1.45 system-ui, sans-serif; margin: 0; background: #f4f6f9; color: #1f2933; }
+  header { background: #0b5cab; color: #fff; padding: 14px 24px; display: flex; justify-content: space-between; align-items: center; }
+  header h1 { font-size: 18px; margin: 0; } header small { opacity: .8; }
+  main { max-width: 1400px; margin: 0 auto; padding: 16px 24px 40px; }
+  .step { background: #fff; border: 1px solid #d8dde6; border-radius: 8px; padding: 14px 18px; margin-bottom: 12px; }
+  .step.off { opacity: .45; pointer-events: none; }
+  .step h2 { font-size: 15px; margin: 0 0 10px; }
+  .step h2 span { display: inline-block; width: 22px; height: 22px; border-radius: 50%; background: #0b5cab; color: #fff; text-align: center; font-size: 13px; line-height: 22px; margin-right: 8px; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 6px 0; }
+  select, input[type=text] { padding: 6px 8px; border: 1px solid #b9c1cc; border-radius: 4px; font: inherit; min-width: 260px; }
+  #sources { min-width: 600px; }
+  button { padding: 6px 14px; border: 1px solid #0b5cab; background: #0b5cab; color: #fff; border-radius: 4px; font: inherit; cursor: pointer; }
+  button.alt { background: #fff; color: #0b5cab; }
+  button:disabled { opacity: .5; cursor: wait; }
+  .status { color: #52606d; margin-top: 6px; min-height: 1.2em; } .status.err { color: #c23934; } .status.ok { color: #2e844a; }
+  details { margin-top: 8px; } summary { cursor: pointer; color: #0b5cab; }
+  .note { background: #fff8e1; border: 1px solid #f2d27c; padding: 8px 12px; border-radius: 4px; margin: 8px 0; }
+  table { border-collapse: collapse; width: 100%; margin-top: 10px; font-size: 13px; }
+  th { position: sticky; top: 0; background: #eef1f6; text-align: left; padding: 6px 8px; border-bottom: 2px solid #d8dde6; }
+  td { padding: 6px 8px; border-bottom: 1px solid #eceff3; vertical-align: top; }
+  td:nth-child(3) { min-width: 240px; } td:nth-child(6) { min-width: 220px; }
+  tr.group td { background: #e3ecf7; font-weight: 600; color: #0b5cab; }
+  code { font-size: 12px; background: #f1f3f6; padding: 1px 4px; border-radius: 3px; word-break: break-all; }
+  .badge { display: inline-block; font-size: 11px; padding: 1px 6px; border-radius: 10px; margin: 1px 2px 1px 0; white-space: nowrap; }
+  .req { background: #fde2e1; color: #a61a14; } .ro { background: #e8e8e8; color: #444; } .db { background: #fff0d6; color: #8c4b02; }
+  .muted { color: #7b8794; font-size: 12px; } .d div { margin-bottom: 2px; }
+</style></head><body>
+<header><div><h1>Record page field inspector</h1><small>Read-only: only queries and describes run against the org</small></div>
+<button class="alt" onclick="quitApp()">Quit</button></header>
+<main>
+<section class="step" id="s1"><h2><span>1</span>Authenticate with the org</h2>
+  <div class="row"><select id="orgs"></select>
+    <button onclick="useOrg()">Use this org</button><button class="alt" onclick="loadOrgs()">Refresh list</button></div>
+  <details id="loginBox"><summary>Log in to a new org</summary>
+    <div class="row">
+      <label><input type="radio" name="kind" value="https://login.salesforce.com" checked> Production / Developer</label>
+      <label><input type="radio" name="kind" value="https://test.salesforce.com"> Sandbox</label>
+      <label><input type="radio" name="kind" value="custom"> My Domain URL</label>
+      <input type="text" id="customUrl" placeholder="https://mycompany--dev.sandbox.my.salesforce.com">
+    </div>
+    <div class="row"><input type="text" id="alias" placeholder="Alias to save it under, e.g. mydev">
+      <button onclick="login()">Log in (opens a browser tab)</button></div>
+  </details>
+  <div class="status" id="st1"></div></section>
+
+<section class="step off" id="s2"><h2><span>2</span>Pick the object</h2>
+  <div class="row"><input type="text" id="obj" list="objList" placeholder="Type to search, e.g. Account or Contact">
+    <datalist id="objList"></datalist><button onclick="loadSources()">Find its pages</button></div>
+  <div class="status" id="st2"></div></section>
+
+<section class="step off" id="s3"><h2><span>3</span>Pick the record page or page layout</h2>
+  <div class="row"><select id="sources"></select><button onclick="loadFields()">Show fields</button></div>
+  <div class="muted">Not sure which page users see? In Setup &gt; Lightning App Builder, open the page and check Activation.</div>
+  <div class="status" id="st3"></div></section>
+
+<section class="step off" id="s4"><h2><span>4</span>Fields on the page</h2>
+  <div id="summary"></div>
+  <div class="row"><input type="text" id="filter" placeholder="Filter: label, API name, type, section..." oninput="render()"></div>
+  <table><thead><tr><th>#</th><th>Label</th><th>API name</th><th>Type</th><th>On page</th><th>Shown only when</th><th>Details</th></tr></thead>
+  <tbody id="rows"></tbody></table></section>
+</main>
+<script>
+const T = "__TOKEN__";
+let org = null, objects = [], fields = [];
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+
+async function api(action, body = {}) {
+  const r = await fetch("/api/" + action, {method: "POST", headers: {"X-Token": T, "Content-Type": "application/json"}, body: JSON.stringify(body)});
+  const j = await r.json();
+  if (!j.ok) throw new Error(j.error);
+  return j.result;
+}
+function status(n, msg, cls = "") { const e = $("st" + n); e.textContent = msg; e.className = "status " + cls; }
+function enable(upTo) { for (let i = 2; i <= 4; i++) $("s" + i).classList.toggle("off", i > upTo); }
+async function work(n, msg, fn) {
+  const btns = document.querySelectorAll("button"); btns.forEach(b => b.disabled = true);
+  status(n, msg);
+  try { await fn(); } catch (e) { status(n, e.message, "err"); }
+  finally { btns.forEach(b => b.disabled = false); }
+}
+
+function loadOrgs(select) {
+  return work(1, "Reading the orgs this computer is connected to...", async () => {
+    const orgs = await api("orgs");
+    $("orgs").innerHTML = orgs.map(o => `<option value="${esc(o.value)}">${esc(o.alias || "-")} | ${esc(o.username)} | ${esc(o.status)}</option>`).join("");
+    if (select) $("orgs").value = select;
+    $("loginBox").open = !orgs.length;
+    status(1, orgs.length ? "Pick an org, or log in to a new one." : "No orgs connected yet: log in below.");
+  });
+}
+function connected(info) {
+  org = info.org;
+  status(1, `Connected: ${info.username} at ${info.instanceUrl}`, "ok");
+  enable(2); $("obj").value = ""; status(2, "Loading the object list...");
+  api("objects", {org}).then(list => {
+    objects = list;
+    $("objList").innerHTML = list.map(n => `<option value="${esc(n)}">`).join("");
+    status(2, `${list.length} objects. Start typing a name.`);
+    $("obj").focus();
+  }).catch(e => status(2, e.message, "err"));
+}
+function useOrg() {
+  if (!$("orgs").value) return status(1, "No org selected.", "err");
+  enable(1);
+  work(1, "Checking the connection...", async () => connected(await api("connect", {org: $("orgs").value})));
+}
+function login() {
+  let url = document.querySelector("input[name=kind]:checked").value;
+  if (url === "custom") url = $("customUrl").value.trim();
+  const alias = $("alias").value.trim();
+  if (!url) return status(1, "Enter the My Domain URL.", "err");
+  if (!alias) return status(1, "Enter an alias, e.g. mydev.", "err");
+  enable(1);
+  work(1, "A Salesforce login tab has opened. Log in there, then come back here...", async () => {
+    const info = await api("login", {url, alias});
+    await loadOrgs(alias);
+    connected(info);
+  });
+}
+
+function loadSources() {
+  const typed = $("obj").value.trim().toLowerCase();
+  const obj = objects.find(n => n.toLowerCase() === typed);
+  if (!obj) {
+    const hits = objects.filter(n => n.toLowerCase().includes(typed)).slice(0, 8);
+    return status(2, hits.length ? "Pick one of the suggestions, e.g. " + hits.join(", ") : "No object matches that.", "err");
+  }
+  $("obj").value = obj; enable(2);
+  work(2, "Finding record pages and layouts...", async () => {
+    const r = await api("sources", {org, obj});
+    const opt = (kind, x) => `<option value="${kind}|${esc(x.id)}">${esc(x.label)}</option>`;
+    $("sources").innerHTML =
+      (r.pages.length ? `<optgroup label="Lightning record pages (newest first)">${r.pages.map(p => opt("page", p)).join("")}</optgroup>` : "") +
+      (r.layouts.length ? `<optgroup label="Page layouts (assigned profiles)">${r.layouts.map(l => opt("layout", l)).join("")}</optgroup>` : "");
+    status(2, `${obj}: ${r.pages.length} record pages, ${r.layouts.length} page layouts.`, "ok");
+    if (!r.pages.length && !r.layouts.length) return status(3, "This object has no record pages or layouts.", "err");
+    enable(3); status(3, r.pages.length ? "" : "No Lightning record pages: pick a page layout.");
+  });
+}
+function loadFields() {
+  const [kind, id] = $("sources").value.split("|");
+  const obj = $("obj").value, name = $("sources").selectedOptions[0].textContent;
+  enable(3);
+  work(3, "Reading the page and describing its fields...", async () => {
+    const r = await api("fields", {org, obj, kind, id});
+    fields = r.fields;
+    $("summary").innerHTML = `<b>${esc(obj)}</b> &middot; ${esc(name)}<br>${esc(r.summary)}` +
+      (r.usesLayout ? `<div class="note">This page also has a Record Detail component (desktop or mobile), which shows the fields of a page layout. Pick that layout in step 3 to see those fields too.</div>` : "");
+    $("filter").value = ""; render(); enable(4);
+    status(3, `Found ${fields.length} fields.`, "ok");
+  });
+}
+function render() {
+  const q = $("filter").value.trim().toLowerCase();
+  let html = "", current = null;
+  for (const f of fields) {
+    const text = [f.label, f.api, f.type, f.location, f.rule, f.values, f.formula, f.help, f.lookup].join(" ").toLowerCase();
+    if (q && !text.includes(q)) continue;
+    if (f.location !== current) {
+      current = f.location;
+      html += `<tr class="group"><td colspan="7">${esc(current)} (${fields.filter(x => x.location === current).length})</td></tr>`;
+    }
+    const badges = (f.page === "required" ? `<span class="badge req">Required</span>` : f.page === "readonly" ? `<span class="badge ro">Read-only</span>` : "") +
+                   (f.db_required ? `<span class="badge db">Required in database</span>` : "");
+    const det = [["Looks up", f.lookup], ["Values", f.values], ["Formula", f.formula], ["Help", f.help]]
+      .filter(x => x[1]).map(x => `<div><span class="muted">${x[0]}:</span> ${esc(x[1])}</div>`).join("");
+    html += `<tr><td>${f.n}</td><td>${f.missing ? `<span class="req badge">not found or no access</span>` : esc(f.label)}</td>
+      <td><code>${esc(f.api)}</code>${f.on_object ? `<div class="muted">field on ${esc(f.on_object)}</div>` : ""}</td>
+      <td>${esc(f.type)}</td><td>${badges}</td><td>${f.rule ? `<code>${esc(f.rule)}</code>` : ""}</td><td class="d">${det}</td></tr>`;
+  }
+  $("rows").innerHTML = html || `<tr><td colspan="7" class="muted">No fields match the filter.</td></tr>`;
+}
+async function quitApp() {
+  await api("quit").catch(() => {});
+  document.body.innerHTML = "<main><h2>Stopped. You can close this tab.</h2></main>";
+}
+loadOrgs();
+</script></body></html>
+"""
 
 
 # ---------------------------------------------------------------------- main
@@ -342,6 +667,8 @@ def report(org, obj, source_name, rows):
 def main():
     if not SF:
         sys.exit("Salesforce CLI (sf) not found on PATH. Install it from https://developer.salesforce.com/tools/salesforcecli")
+    if "--cli" not in sys.argv:
+        return run_gui()
     print("Record page field inspector (read-only)")
     org = pick_org()
     obj = None

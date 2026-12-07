@@ -15,8 +15,13 @@ It is read-only: it only runs queries, describes and `sf org login web`.
 ## Run
 
 ```
-python3 sf_page_fields.py        # Windows: py sf_page_fields.py
+python3 sf_page_fields.py          # opens the tool in your browser   (Windows: py sf_page_fields.py)
+python3 sf_page_fields.py --cli    # same steps in the terminal
 ```
+
+The browser version is a page served by the script itself on `127.0.0.1` (this computer only); keep the
+terminal window open while you use it and press Quit in the page (or Ctrl+C) to stop. No Tkinter or other
+GUI library is needed.
 
 The tool walks you through:
 
@@ -24,7 +29,7 @@ The tool walks you through:
 2. **Object**: type the API name or part of it to search.
 3. **Record page**: pick one of the object's Lightning record pages, or type `l` to use a page layout. To see which page users get, open it in Lightning App Builder and check Activation.
 4. **Placement**: reads where each field sits. Dynamic Forms pages give tab, section, page behaviour and visibility rules. A page with a Record Detail component also asks for the page layout behind it, since those fields live on the layout.
-5. **Describe**: prints each field, grouped by section, plus a summary.
+5. **Describe**: shows each field, grouped by section, plus a summary. In the browser the table has a filter box.
 
 ## The same steps by hand
 
