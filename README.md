@@ -31,6 +31,9 @@ The tool walks you through:
 4. **Placement**: reads where each field sits. Dynamic Forms pages give tab, section, page behaviour and visibility rules. A page with a Record Detail component also asks for the page layout behind it, since those fields live on the layout.
 5. **Describe**: shows each field, grouped by section, plus a summary. In the browser the table has a filter box.
 
+In the browser, step 4 also has **Export CSV**, **Export Excel** (.xlsx) and **Export PDF**. They export the rows shown,
+so a filter applies. PDF opens the browser's print window: choose "Save as PDF" as the destination.
+
 ## The same steps by hand
 
 ```

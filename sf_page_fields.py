@@ -17,7 +17,9 @@ is changed. Needs Python 3.8+ and the Salesforce CLI (`sf`) on PATH.
   python3 sf_page_fields.py         opens the tool in your browser (local only)
   python3 sf_page_fields.py --cli   runs the same steps in the terminal
 """
+import base64
 import http.server
+import io
 import json
 import os
 import re
@@ -27,6 +29,8 @@ import subprocess
 import sys
 import threading
 import webbrowser
+import zipfile
+from xml.sax.saxutils import escape as xml_escape
 
 SF = shutil.which("sf")
 ENV = dict(os.environ, SF_DISABLE_AUTOUPDATE="true", SF_AUTOUPDATE_DISABLE="true")
@@ -400,6 +404,9 @@ def gui_api(action, a):
             raise SfError("Login did not finish. " + (p.stderr or p.stdout).strip()[-300:])
         a = {"org": alias}
         action = "connect"
+    if action == "xlsx":
+        rows = [[str(v) for v in row] for row in a.get("rows") or []]
+        return base64.b64encode(xlsx_bytes([str(h) for h in a.get("header") or []], rows)).decode("ascii")
     org = checked(a.get("org"), ORG_RE, "org")
     if action == "connect":
         info = sf("org", "display", "-o", org)
@@ -422,6 +429,64 @@ def gui_api(action, a):
         fields = describe_rows(org, obj, rows)
         return {"fields": fields, "summary": summary_text(fields), "usesLayout": uses_layout}
     raise SfError("Unknown action.")
+
+
+def xlsx_bytes(header, rows):
+    """A one-sheet .xlsx (bold, frozen header row) built with the standard library only."""
+    bad = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+    def col(i):
+        name = ""
+        i += 1
+        while i:
+            i, r = divmod(i - 1, 26)
+            name = chr(65 + r) + name
+        return name
+
+    def cell(r, c, v):
+        v = xml_escape(bad.sub("", str(v))[:32767])
+        style = ' s="1"' if r == 1 else ""
+        return f'<c r="{col(c)}{r}" t="inlineStr"{style}><is><t xml:space="preserve">{v}</t></is></c>'
+
+    data = [header] + rows
+    widths = "".join(f'<col min="{i + 1}" max="{i + 1}" width="{min(60, max(8, max(len(str(r[i])) for r in data) + 2))}" '
+                     'customWidth="1"/>' for i in range(len(header)))
+    body = "".join(f'<row r="{r}">' + "".join(cell(r, c, v) for c, v in enumerate(row)) + "</row>"
+                   for r, row in enumerate(data, 1))
+    main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    head = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    parts = {
+        "[Content_Types].xml": head + '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+            '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+            '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>',
+        "_rels/.rels": head + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            f'<Relationship Id="rId1" Type="{rel}/officeDocument" Target="xl/workbook.xml"/></Relationships>',
+        "xl/workbook.xml": head + f'<workbook xmlns="{main}" xmlns:r="{rel}"><sheets>'
+            '<sheet name="Fields" sheetId="1" r:id="rId1"/></sheets></workbook>',
+        "xl/_rels/workbook.xml.rels": head + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            f'<Relationship Id="rId1" Type="{rel}/worksheet" Target="worksheets/sheet1.xml"/>'
+            f'<Relationship Id="rId2" Type="{rel}/styles" Target="styles.xml"/></Relationships>',
+        "xl/styles.xml": head + f'<styleSheet xmlns="{main}">'
+            '<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts>'
+            '<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>'
+            '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>'
+            '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+            '<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+            '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs>'
+            '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>',
+        "xl/worksheets/sheet1.xml": head + f'<worksheet xmlns="{main}"><sheetViews><sheetView workbookViewId="0">'
+            '<pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>'
+            f'<cols>{widths}</cols><sheetData>{body}</sheetData></worksheet>',
+    }
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, xml in parts.items():
+            z.writestr(name, xml)
+    return buf.getvalue()
 
 
 def run_gui():
@@ -494,6 +559,8 @@ PAGE = r"""<!DOCTYPE html>
   button { padding: 6px 14px; border: 1px solid #0b5cab; background: #0b5cab; color: #fff; border-radius: 4px; font: inherit; cursor: pointer; }
   button.alt { background: #fff; color: #0b5cab; }
   button:disabled { opacity: .5; cursor: wait; }
+  .spin { display: inline-block; width: 12px; height: 12px; border: 2px solid #c9d1db; border-top-color: #0b5cab; border-radius: 50%; animation: rot .7s linear infinite; vertical-align: -2px; margin-right: 7px; }
+  @keyframes rot { to { transform: rotate(360deg); } }
   .status { color: #52606d; margin-top: 6px; min-height: 1.2em; } .status.err { color: #c23934; } .status.ok { color: #2e844a; }
   details { margin-top: 8px; } summary { cursor: pointer; color: #0b5cab; }
   .note { background: #fff8e1; border: 1px solid #f2d27c; padding: 8px 12px; border-radius: 4px; margin: 8px 0; }
@@ -506,6 +573,13 @@ PAGE = r"""<!DOCTYPE html>
   .badge { display: inline-block; font-size: 11px; padding: 1px 6px; border-radius: 10px; margin: 1px 2px 1px 0; white-space: nowrap; }
   .req { background: #fde2e1; color: #a61a14; } .ro { background: #e8e8e8; color: #444; } .db { background: #fff0d6; color: #8c4b02; }
   .muted { color: #7b8794; font-size: 12px; } .d div { margin-bottom: 2px; }
+  @media print {
+    @page { size: landscape; margin: 10mm; }
+    body { background: #fff; font-size: 11px; }
+    header, #s1, #s2, #s3, #s4 h2, #s4 .row, #st4, .note { display: none !important; }
+    main { padding: 0; max-width: none; } .step { border: none; padding: 0; margin: 0; }
+    th { position: static; } tr { break-inside: avoid; } code { background: none; }
+  }
 </style></head><body>
 <header><div><h1>Record page field inspector</h1><small>Read-only: only queries and describes run against the org</small></div>
 <button class="alt" onclick="quitApp()">Quit</button></header>
@@ -537,13 +611,16 @@ PAGE = r"""<!DOCTYPE html>
 
 <section class="step off" id="s4"><h2><span>4</span>Fields on the page</h2>
   <div id="summary"></div>
-  <div class="row"><input type="text" id="filter" placeholder="Filter: label, API name, type, section..." oninput="render()"></div>
+  <div class="row"><input type="text" id="filter" placeholder="Filter: label, API name, type, section..." oninput="render()">
+    <button class="alt" onclick="exportCsv()">Export CSV</button><button class="alt" onclick="exportXlsx()">Export Excel</button>
+    <button class="alt" onclick="exportPdf()">Export PDF</button><span class="muted">Exports the rows shown (filter applies).</span></div>
+  <div class="status" id="st4"></div>
   <table><thead><tr><th>#</th><th>Label</th><th>API name</th><th>Type</th><th>On page</th><th>Shown only when</th><th>Details</th></tr></thead>
   <tbody id="rows"></tbody></table></section>
 </main>
 <script>
 const T = "__TOKEN__";
-let org = null, objects = [], fields = [];
+let org = null, objects = [], fields = [], shown = [], fileBase = "fields";
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 
@@ -553,11 +630,11 @@ async function api(action, body = {}) {
   if (!j.ok) throw new Error(j.error);
   return j.result;
 }
-function status(n, msg, cls = "") { const e = $("st" + n); e.textContent = msg; e.className = "status " + cls; }
+function status(n, msg, cls = "", spin = false) { const e = $("st" + n); e.innerHTML = (spin ? '<span class="spin"></span>' : "") + esc(msg); e.className = "status " + cls; }
 function enable(upTo) { for (let i = 2; i <= 4; i++) $("s" + i).classList.toggle("off", i > upTo); }
 async function work(n, msg, fn) {
   const btns = document.querySelectorAll("button"); btns.forEach(b => b.disabled = true);
-  status(n, msg);
+  status(n, msg, "", true);
   try { await fn(); } catch (e) { status(n, e.message, "err"); }
   finally { btns.forEach(b => b.disabled = false); }
 }
@@ -574,7 +651,7 @@ function loadOrgs(select) {
 function connected(info) {
   org = info.org;
   status(1, `Connected: ${info.username} at ${info.instanceUrl}`, "ok");
-  enable(2); $("obj").value = ""; status(2, "Loading the object list...");
+  enable(2); $("obj").value = ""; status(2, "Loading the object list...", "", true);
   api("objects", {org}).then(list => {
     objects = list;
     $("objList").innerHTML = list.map(n => `<option value="${esc(n)}">`).join("");
@@ -611,7 +688,7 @@ function loadSources() {
   $("obj").value = obj; enable(2);
   work(2, "Finding record pages and layouts...", async () => {
     const r = await api("sources", {org, obj});
-    const opt = (kind, x) => `<option value="${kind}|${esc(x.id)}">${esc(x.label)}</option>`;
+    const opt = (kind, x) => `<option value="${kind}|${esc(x.id)}" data-name="${esc(x.name)}">${esc(x.label)}</option>`;
     $("sources").innerHTML =
       (r.pages.length ? `<optgroup label="Lightning record pages (newest first)">${r.pages.map(p => opt("page", p)).join("")}</optgroup>` : "") +
       (r.layouts.length ? `<optgroup label="Page layouts (assigned profiles)">${r.layouts.map(l => opt("layout", l)).join("")}</optgroup>` : "");
@@ -622,7 +699,8 @@ function loadSources() {
 }
 function loadFields() {
   const [kind, id] = $("sources").value.split("|");
-  const obj = $("obj").value, name = $("sources").selectedOptions[0].textContent;
+  const obj = $("obj").value, sel = $("sources").selectedOptions[0], name = sel.textContent;
+  fileBase = (obj + "_" + sel.dataset.name + "_fields").replace(/[^\w.-]+/g, "_");
   enable(3);
   work(3, "Reading the page and describing its fields...", async () => {
     const r = await api("fields", {org, obj, kind, id});
@@ -636,9 +714,11 @@ function loadFields() {
 function render() {
   const q = $("filter").value.trim().toLowerCase();
   let html = "", current = null;
+  shown = [];
   for (const f of fields) {
     const text = [f.label, f.api, f.type, f.location, f.rule, f.values, f.formula, f.help, f.lookup].join(" ").toLowerCase();
     if (q && !text.includes(q)) continue;
+    shown.push(f);
     if (f.location !== current) {
       current = f.location;
       html += `<tr class="group"><td colspan="7">${esc(current)} (${fields.filter(x => x.location === current).length})</td></tr>`;
@@ -652,6 +732,39 @@ function render() {
       <td>${esc(f.type)}</td><td>${badges}</td><td>${f.rule ? `<code>${esc(f.rule)}</code>` : ""}</td><td class="d">${det}</td></tr>`;
   }
   $("rows").innerHTML = html || `<tr><td colspan="7" class="muted">No fields match the filter.</td></tr>`;
+}
+const COLS = ["Tab / Section", "#", "Label", "API name", "Field on object", "Type", "On page", "Required in database",
+              "Shown only when", "Looks up", "Values", "Formula", "Help"];
+const rowOf = f => [f.location, f.n, f.missing ? "(not found or no access)" : f.label, f.api, f.on_object, f.type,
+                    {required: "Required", readonly: "Read-only"}[f.page] || "", f.db_required ? "Yes" : "",
+                    f.rule, f.lookup, f.values, f.formula, f.help].map(v => String(v ?? ""));
+function download(blob, name) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob); a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+function exportCsv() {
+  if (!shown.length) return status(4, "Nothing to export.", "err");
+  const q = v => '"' + v.replace(/"/g, '""') + '"';
+  const csv = [COLS, ...shown.map(rowOf)].map(r => r.map(q).join(",")).join("\r\n");
+  download(new Blob(["\ufeff" + csv], {type: "text/csv;charset=utf-8"}), fileBase + ".csv");
+  status(4, `Saved ${fileBase}.csv (${shown.length} rows).`, "ok");
+}
+function exportXlsx() {
+  if (!shown.length) return status(4, "Nothing to export.", "err");
+  work(4, "Building the Excel file...", async () => {
+    const b64 = await api("xlsx", {header: COLS, rows: shown.map(rowOf)});
+    const bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+    download(new Blob([bytes], {type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}), fileBase + ".xlsx");
+    status(4, `Saved ${fileBase}.xlsx (${shown.length} rows).`, "ok");
+  });
+}
+function exportPdf() {
+  if (!shown.length) return status(4, "Nothing to export.", "err");
+  status(4, 'In the print window, choose "Save as PDF" as the destination.');
+  const old = document.title; document.title = fileBase;
+  window.print();
+  document.title = old;
 }
 async function quitApp() {
   await api("quit").catch(() => {});
