@@ -405,8 +405,10 @@ def gui_api(action, a):
         a = {"org": alias}
         action = "connect"
     if action == "xlsx":
-        rows = [[str(v) for v in row] for row in a.get("rows") or []]
-        return base64.b64encode(xlsx_bytes([str(h) for h in a.get("header") or []], rows)).decode("ascii")
+        header = [str(h) for h in a.get("header") or []]
+        sheets = [(str(s.get("name") or "Sheet"), header, [[str(v) for v in row] for row in s.get("rows") or []])
+                  for s in a.get("sheets") or []]
+        return base64.b64encode(xlsx_bytes(sheets)).decode("ascii")
     org = checked(a.get("org"), ORG_RE, "org")
     if action == "connect":
         info = sf("org", "display", "-o", org)
@@ -431,8 +433,9 @@ def gui_api(action, a):
     raise SfError("Unknown action.")
 
 
-def xlsx_bytes(header, rows):
-    """A one-sheet .xlsx (bold, frozen header row) built with the standard library only."""
+def xlsx_bytes(sheets):
+    """An .xlsx with one sheet per (name, header, rows), each with a bold, frozen header row,
+    built with the standard library only."""
     bad = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
     def col(i):
@@ -448,28 +451,47 @@ def xlsx_bytes(header, rows):
         style = ' s="1"' if r == 1 else ""
         return f'<c r="{col(c)}{r}" t="inlineStr"{style}><is><t xml:space="preserve">{v}</t></is></c>'
 
-    data = [header] + rows
-    widths = "".join(f'<col min="{i + 1}" max="{i + 1}" width="{min(60, max(8, max(len(str(r[i])) for r in data) + 2))}" '
-                     'customWidth="1"/>' for i in range(len(header)))
-    body = "".join(f'<row r="{r}">' + "".join(cell(r, c, v) for c, v in enumerate(row)) + "</row>"
-                   for r, row in enumerate(data, 1))
+    def sheet_xml(header, rows):
+        data = [header] + rows
+        widths = "".join(f'<col min="{i + 1}" max="{i + 1}" width="{min(60, max(8, max(len(str(r[i])) for r in data) + 2))}" '
+                         'customWidth="1"/>' for i in range(len(header)))
+        body = "".join(f'<row r="{r}">' + "".join(cell(r, c, v) for c, v in enumerate(row)) + "</row>"
+                       for r, row in enumerate(data, 1))
+        return (head + f'<worksheet xmlns="{main}"><sheetViews><sheetView workbookViewId="0">'
+                '<pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>'
+                f'<cols>{widths}</cols><sheetData>{body}</sheetData></worksheet>')
+
+    names, used = [], set()   # Excel sheet names: max 31 chars, no []:*?/\, unique ignoring case
+    for name, _, _ in sheets:
+        base = re.sub(r"[\[\]:*?/\\]", "_", name)[:31] or "Sheet"
+        clean, k = base, 1
+        while clean.lower() in used:
+            k += 1
+            clean = base[:31 - len(f" ({k})")] + f" ({k})"
+        used.add(clean.lower())
+        names.append(clean)
+
     main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
     rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
     head = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    n = len(sheets)
     parts = {
         "[Content_Types].xml": head + '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
             '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
             '<Default Extension="xml" ContentType="application/xml"/>'
             '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
-            '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+            + "".join(f'<Override PartName="/xl/worksheets/sheet{i}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+                      for i in range(1, n + 1)) +
             '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>',
         "_rels/.rels": head + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
             f'<Relationship Id="rId1" Type="{rel}/officeDocument" Target="xl/workbook.xml"/></Relationships>',
         "xl/workbook.xml": head + f'<workbook xmlns="{main}" xmlns:r="{rel}"><sheets>'
-            '<sheet name="Fields" sheetId="1" r:id="rId1"/></sheets></workbook>',
+            + "".join(f'<sheet name="{xml_escape(nm, {chr(34): "&quot;"})}" sheetId="{i}" r:id="rId{i}"/>'
+                      for i, nm in enumerate(names, 1)) + '</sheets></workbook>',
         "xl/_rels/workbook.xml.rels": head + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-            f'<Relationship Id="rId1" Type="{rel}/worksheet" Target="worksheets/sheet1.xml"/>'
-            f'<Relationship Id="rId2" Type="{rel}/styles" Target="styles.xml"/></Relationships>',
+            + "".join(f'<Relationship Id="rId{i}" Type="{rel}/worksheet" Target="worksheets/sheet{i}.xml"/>'
+                      for i in range(1, n + 1)) +
+            f'<Relationship Id="rId{n + 1}" Type="{rel}/styles" Target="styles.xml"/></Relationships>',
         "xl/styles.xml": head + f'<styleSheet xmlns="{main}">'
             '<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts>'
             '<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>'
@@ -478,10 +500,9 @@ def xlsx_bytes(header, rows):
             '<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
             '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs>'
             '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>',
-        "xl/worksheets/sheet1.xml": head + f'<worksheet xmlns="{main}"><sheetViews><sheetView workbookViewId="0">'
-            '<pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>'
-            f'<cols>{widths}</cols><sheetData>{body}</sheetData></worksheet>',
     }
+    for i, (_, header, rows) in enumerate(sheets, 1):
+        parts[f"xl/worksheets/sheet{i}.xml"] = sheet_xml(header, rows)
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
         for name, xml in parts.items():
@@ -605,7 +626,8 @@ PAGE = r"""<!DOCTYPE html>
   <div class="status" id="st2"></div></section>
 
 <section class="step off" id="s3"><h2><span>3</span>Pick the record page or page layout</h2>
-  <div class="row"><select id="sources"></select><button onclick="loadFields()">Show fields</button></div>
+  <div class="row"><select id="sources"></select><button onclick="loadFields()">Show fields</button>
+    <button class="alt" onclick="exportAllXlsx()">Export all (Excel)</button><span class="muted">One Excel file, a tab for each Lightning record page of this object.</span></div>
   <div class="muted">Not sure which page users see? In Setup &gt; Lightning App Builder, open the page and check Activation.</div>
   <div class="status" id="st3"></div></section>
 
@@ -620,7 +642,7 @@ PAGE = r"""<!DOCTYPE html>
 </main>
 <script>
 const T = "__TOKEN__";
-let org = null, objects = [], fields = [], shown = [], fileBase = "fields";
+let org = null, objects = [], pages = [], fields = [], shown = [], fileBase = "fields";
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 
@@ -688,6 +710,7 @@ function loadSources() {
   $("obj").value = obj; enable(2);
   work(2, "Finding record pages and layouts...", async () => {
     const r = await api("sources", {org, obj});
+    pages = r.pages;
     const opt = (kind, x) => `<option value="${kind}|${esc(x.id)}" data-name="${esc(x.name)}">${esc(x.label)}</option>`;
     $("sources").innerHTML =
       (r.pages.length ? `<optgroup label="Lightning record pages (newest first)">${r.pages.map(p => opt("page", p)).join("")}</optgroup>` : "") +
@@ -753,10 +776,33 @@ function exportCsv() {
 function exportXlsx() {
   if (!shown.length) return status(4, "Nothing to export.", "err");
   work(4, "Building the Excel file...", async () => {
-    const b64 = await api("xlsx", {header: COLS, rows: shown.map(rowOf)});
+    const b64 = await api("xlsx", {header: COLS, sheets: [{name: "Fields", rows: shown.map(rowOf)}]});
     const bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
     download(new Blob([bytes], {type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}), fileBase + ".xlsx");
     status(4, `Saved ${fileBase}.xlsx (${shown.length} rows).`, "ok");
+  });
+}
+function exportAllXlsx() {
+  const obj = $("obj").value;
+  if (!pages.length) return status(3, "This object has no Lightning record pages to export.", "err");
+  work(3, "Reading the pages...", async () => {
+    const sheets = [];
+    let total = 0;
+    for (const [i, p] of pages.entries()) {
+      status(3, `Reading page ${i + 1} of ${pages.length}: ${p.name}...`, "", true);
+      const r = await api("fields", {org, obj, kind: "page", id: p.id});
+      const rows = r.fields.map(rowOf);
+      if (r.usesLayout) rows.unshift(["(This page also has a Record Detail component, which shows the fields of a page layout. Those fields are not listed here.)",
+                                      ...Array(COLS.length - 1).fill("")]);
+      sheets.push({name: p.name, rows});
+      total += r.fields.length;
+    }
+    status(3, "Building the Excel file...", "", true);
+    const b64 = await api("xlsx", {header: COLS, sheets});
+    const bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+    const name = (obj + "_all_pages_fields").replace(/[^\w.-]+/g, "_") + ".xlsx";
+    download(new Blob([bytes], {type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}), name);
+    status(3, `Saved ${name} (${pages.length} tabs, ${total} fields).`, "ok");
   });
 }
 function exportPdf() {
