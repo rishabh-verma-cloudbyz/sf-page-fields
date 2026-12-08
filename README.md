@@ -89,8 +89,11 @@ The page walks you through four steps; each unlocks when the one before is done.
    then click **Find its pages**.
 3. **Pick the record page or page layout**, then click **Show fields**.
    Not sure which page users see? In Salesforce Setup > Lightning App Builder, open the page and check **Activation**.
-   - **Export all (Excel)** saves one Excel file with a tab for each Lightning record page of the object,
-     listing that page's fields (the same columns as **Export Excel**).
+   - **Export all (Excel)** saves one Excel file with a tab for each Lightning record page of the object and
+     a tab for each page layout (named `Layout - ...`), listing their fields (the same columns as **Export Excel**).
+     A layout tab's first row lists the profiles it is assigned to. Pages that show a page layout through a
+     *Record Detail* component get their fields from those layout tabs: which layout a user sees depends on
+     their profile and the record type, not on the page.
 4. **Fields on the page**: a table grouped by tab and section. Use the filter box to narrow it down.
    - **Export CSV** / **Export Excel** save the rows shown to your Downloads folder.
    - **Export PDF** opens the print window: choose **Save as PDF** as the printer/destination.

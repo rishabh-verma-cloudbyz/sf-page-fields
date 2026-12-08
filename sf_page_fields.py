@@ -421,7 +421,7 @@ def gui_api(action, a):
         return {"pages": [{"id": p["Id"], "label": f"{p['MasterLabel']}  [{p['DeveloperName']}]  modified "
                            f"{p['LastModifiedDate'][:10]}", "name": p["DeveloperName"]} for p in pages],
                 "layouts": [{"id": l["Id"], "label": f"{l['Name']}  ({profiles_text(l['profiles'])})",
-                             "name": l["Name"]} for l in list_layouts(org, durable)]}
+                             "name": l["Name"], "profiles": l["profiles"]} for l in list_layouts(org, durable)]}
     if action == "fields":
         sid = checked(a.get("id"), ID_RE, "page id")
         if a.get("kind") == "page":
@@ -627,7 +627,7 @@ PAGE = r"""<!DOCTYPE html>
 
 <section class="step off" id="s3"><h2><span>3</span>Pick the record page or page layout</h2>
   <div class="row"><select id="sources"></select><button onclick="loadFields()">Show fields</button>
-    <button class="alt" onclick="exportAllXlsx()">Export all (Excel)</button><span class="muted">One Excel file, a tab for each Lightning record page of this object.</span></div>
+    <button class="alt" onclick="exportAllXlsx()">Export all (Excel)</button><span class="muted">One Excel file: a tab for each Lightning record page and each page layout of this object.</span></div>
   <div class="muted">Not sure which page users see? In Setup &gt; Lightning App Builder, open the page and check Activation.</div>
   <div class="status" id="st3"></div></section>
 
@@ -642,7 +642,7 @@ PAGE = r"""<!DOCTYPE html>
 </main>
 <script>
 const T = "__TOKEN__";
-let org = null, objects = [], pages = [], fields = [], shown = [], fileBase = "fields";
+let org = null, objects = [], pages = [], layouts = [], fields = [], shown = [], fileBase = "fields";
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 
@@ -710,7 +710,7 @@ function loadSources() {
   $("obj").value = obj; enable(2);
   work(2, "Finding record pages and layouts...", async () => {
     const r = await api("sources", {org, obj});
-    pages = r.pages;
+    pages = r.pages; layouts = r.layouts;
     const opt = (kind, x) => `<option value="${kind}|${esc(x.id)}" data-name="${esc(x.name)}">${esc(x.label)}</option>`;
     $("sources").innerHTML =
       (r.pages.length ? `<optgroup label="Lightning record pages (newest first)">${r.pages.map(p => opt("page", p)).join("")}</optgroup>` : "") +
@@ -784,17 +784,21 @@ function exportXlsx() {
 }
 function exportAllXlsx() {
   const obj = $("obj").value;
-  if (!pages.length) return status(3, "This object has no Lightning record pages to export.", "err");
-  work(3, "Reading the pages...", async () => {
+  const todo = [...pages.map(p => ({kind: "page", ...p})), ...layouts.map(l => ({kind: "layout", ...l}))];
+  if (!todo.length) return status(3, "This object has no record pages or layouts to export.", "err");
+  const note = text => [text, ...Array(COLS.length - 1).fill("")];
+  work(3, "Reading the pages and layouts...", async () => {
     const sheets = [];
     let total = 0;
-    for (const [i, p] of pages.entries()) {
-      status(3, `Reading page ${i + 1} of ${pages.length}: ${p.name}...`, "", true);
-      const r = await api("fields", {org, obj, kind: "page", id: p.id});
+    for (const [i, x] of todo.entries()) {
+      status(3, `Reading ${i + 1} of ${todo.length}: ${x.name}...`, "", true);
+      const r = await api("fields", {org, obj, kind: x.kind, id: x.id});
       const rows = r.fields.map(rowOf);
-      if (r.usesLayout) rows.unshift(["(This page also has a Record Detail component, which shows the fields of a page layout. Those fields are not listed here.)",
-                                      ...Array(COLS.length - 1).fill("")]);
-      sheets.push({name: p.name, rows});
+      if (x.kind === "layout")
+        rows.unshift(note(`(Page layout: ${x.name}. Assigned to profiles: ${x.profiles.join(", ") || "none"})`));
+      else if (r.usesLayout)
+        rows.unshift(note("(This page also has a Record Detail component, which shows the fields of a page layout. See the Layout tabs.)"));
+      sheets.push({name: x.kind === "layout" ? "Layout - " + x.name : x.name, rows});
       total += r.fields.length;
     }
     status(3, "Building the Excel file...", "", true);
@@ -802,7 +806,7 @@ function exportAllXlsx() {
     const bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
     const name = (obj + "_all_pages_fields").replace(/[^\w.-]+/g, "_") + ".xlsx";
     download(new Blob([bytes], {type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}), name);
-    status(3, `Saved ${name} (${pages.length} tabs, ${total} fields).`, "ok");
+    status(3, `Saved ${name} (${pages.length} page tabs, ${layouts.length} layout tabs, ${total} fields).`, "ok");
   });
 }
 function exportPdf() {
